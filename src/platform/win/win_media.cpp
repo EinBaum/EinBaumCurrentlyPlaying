@@ -110,13 +110,16 @@ using PFN_CreateStreamOverRAS = HRESULT (WINAPI*)(IUnknown*, REFIID, void**);
     return bytes;
 }
 
-bool readOnce(IMgrStatics* statics, Track& out) {
+[[nodiscard]] IMgr* requestManager(IMgrStatics* statics) {
     IAsyncOp* op = nullptr;
-    if (FAILED(statics->v->RequestAsync(statics, &op))) return false;
+    if (FAILED(statics->v->RequestAsync(statics, &op))) return nullptr;
     IMgr* mgr = static_cast<IMgr*>(await_op(op));
     rel(op);
-    if (!mgr) return false;
+    return mgr;
+}
 
+// A failed GetSessions releases mgr and nulls it so the next poll requests a new manager.
+bool readOnce(IMgr*& mgr, Track& out) {
     IVVSession* sessions = nullptr;
     bool found = false;
     if (SUCCEEDED(mgr->v->GetSessions(mgr, &sessions)) && sessions) {
@@ -207,8 +210,10 @@ bool readOnce(IMgrStatics* statics, Track& out) {
             rel(s);
         }
         rel(sessions);
+    } else {
+        rel(mgr);
+        mgr = nullptr;
     }
-    rel(mgr);
     return found;
 }
 
@@ -227,9 +232,13 @@ void MediaPoller::Impl::run() {
         fatal(std::format("Cannot reach the Windows media session API (RoGetActivationFactory 0x{:08X}); "
                           "needs Windows 10 1809 or newer.", static_cast<uint32_t>(hrFac)));
 
+    // One manager serves every poll: requesting a new one per poll leaks WinRT memory for each
+    // live session.
+    IMgr* mgr = nullptr;
     while (!stop_.load()) {
+        if (!mgr) mgr = requestManager(statics);
         Track t;
-        bool ok = readOnce(statics, t);
+        bool ok = mgr && readOnce(mgr, t);
         EnterCriticalSection(&cs_);
         track_ = ok ? t : Track{};
         seq_++;
@@ -237,6 +246,7 @@ void MediaPoller::Impl::run() {
         for (int i = 0; i < 5 && !stop_.load(); ++i) Sleep(100);   // 500 ms total, chunked so stop_ is checked every 100 ms
     }
 
+    rel(mgr);
     rel(statics);
     WindowsDeleteString(hcls);
     RoUninitialize();
